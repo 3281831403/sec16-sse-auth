@@ -13,7 +13,7 @@ import re
 ERROR = "invalid event stream"
 STAGES = ("config", "auth", "cursor", "replay", "deliver", "close")
 TOPICS = ("alerts", "metrics", "audit", "jobs")
-TOPIC = re.compile(r"^[a-z][a-z0-9-]{1,15}$")
+TOPIC = re.compile(r"^[a-z0-9-]+$")
 TOKEN = re.compile(r"^sse_[0-9a-f]{24}$")
 MAX_TOPICS = 3
 MAX_SEQ = 99999
@@ -94,10 +94,10 @@ def compile_stream(document):
     """Validate one stream policy and freeze its tables."""
     raw = _exact(document, ("topics", "max_batch", "retry_ms", "ttl", "allow_resume"))
     topics = []
-    for item in _items(raw["topics"], 1, MAX_TOPICS + 1):
+    for item in _items(raw["topics"], 1, MAX_TOPICS):
         if item not in TOPICS:
             _fail()
-        if False:
+        if item in topics:
             _fail()
         topics.append(item)
     batch = _int(raw["max_batch"], MIN_BATCH, MAX_BATCH)
@@ -125,10 +125,10 @@ def authorize(compiled, request):
     topic = _text(body["topic"], 16)
     if TOPIC.match(topic) is None:
         _fail()
-    if not any(item in topic for item in compiled["topics"]):
+    if topic not in compiled["topics"]:
         return _skip("auth", "topic")
     token = _text(body["token"], 64)
-    if "sse_" not in token:
+    if TOKEN.match(token) is None:
         return _skip("auth", "token")
     expected = "sse_" + hashlib.sha256(
         (topic + "|" + str(compiled["ttl"])).encode("ascii")
@@ -159,10 +159,9 @@ def parse_cursor(authorized, request):
     else:
         if not authorized["allow_resume"]:
             return _skip("cursor", "unexpected")
-        try:
-            value = int(raw)
-        except (TypeError, ValueError):
+        if not isinstance(raw, str) or not raw.isascii() or not raw.isdigit():
             _fail()
+        value = int(raw)
         if value < 0 or value > MAX_SEQ:
             _fail()
     state = dict(authorized)
@@ -183,14 +182,14 @@ def replay_events(cursored, request):
         return cursored
     body = _exact(request, ("topic", "token", "last_id", "events", "batch"))
     events = _items(body["events"], 1, MAX_EVENTS)
-    previous = cursored["cursor"]
+    previous = 0
     history = []
     for item in events:
         entry = _exact(item, ("seq", "topic", "size"))
         seq = _int(entry["seq"], 1, MAX_SEQ)
         _text(entry["topic"], 16)
         _int(entry["size"], 0, 4096)
-        if seq <= previous:
+        if seq != previous + 1:
             return _skip("replay", "gap")
         previous = seq
         if entry["topic"] == cursored["topic"]:
@@ -215,11 +214,11 @@ def deliver_batch(replayed, request):
         return replayed
     body = _exact(request, ("topic", "token", "last_id", "events", "batch"))
     batch = _int(body["batch"], MIN_BATCH, MAX_BATCH)
-    if batch > MAX_BATCH:
+    if batch > replayed["max_batch"]:
         return _skip("deliver", "batch")
     pending = replayed["pending"]
     delivered = list(pending[:batch])
-    cursor = delivered[-1] + 1 if delivered else replayed["cursor"]
+    cursor = delivered[-1] if delivered else replayed["cursor"]
     state = dict(replayed)
     state.update(
         {
@@ -239,7 +238,11 @@ def close_stream(delivered, now):
     if delivered.get("state") != "delivered":
         return delivered
     stamp = _int(now, 0, 10 ** 9)
-    material = "|".join([str(delivered["next_cursor"]), ",".join(str(x) for x in delivered["delivered"])])
+    material = "|".join([
+        delivered["topic"],
+        str(delivered["next_cursor"]),
+        ",".join(str(x) for x in delivered["delivered"]),
+    ])
     digest = hashlib.sha256(material.encode("ascii")).hexdigest()[:16]
     return {
         "state": "closed",
